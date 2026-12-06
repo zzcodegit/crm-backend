@@ -2,7 +2,7 @@ from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import get_db
 from models import (
@@ -436,10 +436,17 @@ def list_orders(
     status_filter: str | None = Query(None, description="new | accepted | all"),
     limit: int = Query(LIMIT_ORDERS, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    all_in_period: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    q = db.query(Order).order_by(Order.created_at.desc())
+    if all_in_period and (date_from is None or date_to is None or offset != 0):
+        raise HTTPException(422, "Нужны обе даты периода без смещения")
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise HTTPException(422, "Дата начала позже даты окончания")
+    q = db.query(Order).order_by(Order.created_at.desc(), Order.id.desc())
     if is_consultant(current_user) and not is_admin(current_user) and not is_manager(current_user):
         q = q.filter(Order.consultant_id == current_user.id)
     elif is_manager(current_user) and not is_admin(current_user):
@@ -448,6 +455,22 @@ def list_orders(
         q = q.filter(Order.status == "new")
     elif status_filter == "accepted":
         q = q.filter(Order.status == "accepted")
+    if date_from is not None:
+        q = q.filter(Order.date >= date_from)
+    if date_to is not None:
+        q = q.filter(Order.date <= date_to)
+    if all_in_period:
+        # Read relationships in batches; conversion below must not perform per-order queries.
+        q = q.options(
+            joinedload(Order.order_status_rel), joinedload(Order.priority_rel),
+            joinedload(Order.organization_rel), joinedload(Order.department_rel),
+            joinedload(Order.warehouse_rel), joinedload(Order.author_rel),
+            selectinload(Order.items).options(
+                joinedload(OrderItem.product_rel), joinedload(OrderItem.characteristic_rel),
+                joinedload(OrderItem.vat_rate_rel),
+            ),
+        )
+        return {"items": [_order_to_response(order) for order in q.all()], "has_more": False}
     orders = q.offset(offset).limit(limit + 1).all()
     has_more = len(orders) > limit
     if has_more:
