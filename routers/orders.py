@@ -2,7 +2,7 @@ from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session
 
 from database import get_db
 from models import (
@@ -460,17 +460,19 @@ def list_orders(
     if date_to is not None:
         q = q.filter(Order.date <= date_to)
     if all_in_period:
-        # Read relationships in batches; conversion below must not perform per-order queries.
-        q = q.options(
-            joinedload(Order.order_status_rel), joinedload(Order.priority_rel),
-            joinedload(Order.organization_rel), joinedload(Order.department_rel),
-            joinedload(Order.warehouse_rel), joinedload(Order.author_rel),
-            selectinload(Order.items).options(
-                joinedload(OrderItem.product_rel), joinedload(OrderItem.characteristic_rel),
-                joinedload(OrderItem.vat_rate_rel),
-            ),
-        )
-        return {"items": [_order_to_response(order) for order in q.all()], "has_more": False}
+        # This list/export needs only the columns visible on the orders screen.
+        # Do not load detailed line items or client fields for the entire period.
+        rows = q.outerjoin(Warehouse, Order.warehouse_id == Warehouse.id).with_entities(
+            Order.id, Order.order_number, Order.date, Order.status,
+            Order.consultant, Order.warehouse, Warehouse.name.label("warehouse_name"), Order.total,
+        ).all()
+        return {"items": [
+            {"id": row.id, "order_number": row.order_number,
+             "date": _format_date_as_moscow_datetime(row.date), "status": row.status,
+             "consultant": row.consultant, "warehouse": row.warehouse,
+             "warehouse_name": row.warehouse_name, "total": float(row.total or 0)}
+            for row in rows
+        ], "has_more": False}
     orders = q.offset(offset).limit(limit + 1).all()
     has_more = len(orders) > limit
     if has_more:
